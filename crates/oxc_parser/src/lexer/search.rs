@@ -16,12 +16,33 @@ pub(super) fn prefix_len(bytes: &[u8], matches: impl Fn(u8) -> bool) -> usize {
     let mut rest = bytes;
     if cfg!(any(target_feature = "sse2", target_feature = "neon", target_feature = "simd128")) {
         while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
-            let mut mask = 0u16;
-            for (i, &byte) in chunk.iter().enumerate() {
-                mask |= u16::from(matches(byte)) << i;
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            {
+                use std::arch::aarch64::*;
+                let lanes: [u8; 16] = chunk.map(|b| 0u8.wrapping_sub(u8::from(matches(b))));
+                // SAFETY: 16 bytes, NEON enabled. Preserve four bits per byte.
+                let v = unsafe { vld1q_u8(lanes.as_ptr()) };
+                // SAFETY: NEON enabled by the target guard.
+                let nibbles = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(v)) };
+                // SAFETY: NEON enabled by the target guard.
+                let bits = unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) };
+                if bits != u64::MAX {
+                    return bytes.len() - rest.len() + (bits.trailing_ones() >> 2) as usize;
+                }
             }
-            if mask != u16::MAX {
-                return bytes.len() - rest.len() + mask.trailing_ones() as usize;
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )))]
+            {
+                let mut mask = 0u16;
+                for (i, &byte) in chunk.iter().enumerate() {
+                    mask |= u16::from(matches(byte)) << i;
+                }
+                if mask != u16::MAX {
+                    return bytes.len() - rest.len() + mask.trailing_ones() as usize;
+                }
             }
             rest = tail;
         }
