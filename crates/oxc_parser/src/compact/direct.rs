@@ -25,7 +25,6 @@ pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool
         p.program(ty.is_module() || ty.is_unambiguous()).is_some()
             && p.lexer.errors.is_empty()
             && p.lexer.deferred_module_errors.is_empty()
-            && p.lexer.trivia_builder.comments.is_empty()
     })
 }
 
@@ -80,6 +79,118 @@ impl Direct<'_, '_> {
         Some(())
     }
 
+    fn binding(&mut self) -> Option<()> {
+        if self.token.kind() != K::Ident {
+            return None;
+        }
+        self.leaf(A::BindingIdentifier)
+    }
+
+    fn module_source(&mut self) -> Option<()> {
+        if self.token.kind() != K::Str || self.token.escaped() {
+            return None;
+        }
+        self.leaf(A::StringLiteral)
+    }
+
+    fn import(&mut self) -> Option<()> {
+        self.bump()?;
+        if self.token.kind() == K::Str {
+            return self.module_source();
+        }
+        if self.typescript && self.token.kind() == K::Type {
+            self.bump()?;
+            if !matches!(self.token.kind(), K::LCurly | K::Star) {
+                return None;
+            }
+        }
+        if self.token.kind() == K::Ident {
+            let first = self.mark()?;
+            let start = self.token.start();
+            self.binding()?;
+            self.close(first, start, A::ImportDefaultSpecifier);
+            if self.token.kind() == K::From {
+                self.bump()?;
+                return self.module_source();
+            }
+            self.expect(K::Comma)?;
+        }
+        if self.token.kind() == K::Star {
+            let first = self.mark()?;
+            let start = self.token.start();
+            self.bump()?;
+            self.expect(K::As)?;
+            self.binding()?;
+            self.close(first, start, A::ImportNamespaceSpecifier);
+        } else {
+            self.specifiers(true)?;
+        }
+        self.expect(K::From)?;
+        self.module_source()
+    }
+
+    fn specifiers(&mut self, import: bool) -> Option<()> {
+        self.expect(K::LCurly)?;
+        while self.token.kind() != K::RCurly {
+            let first = self.mark()?;
+            let start = self.token.start();
+            let name = self.token.kind();
+            if name != K::Ident && !(import && name == K::Default) {
+                return None;
+            }
+            self.leaf(A::IdentifierName)?;
+            if self.token.kind() == K::As {
+                self.bump()?;
+                if import {
+                    self.binding()?;
+                } else if self.token.kind().is_identifier_name() {
+                    self.leaf(A::IdentifierName)?;
+                } else {
+                    return None;
+                }
+            } else {
+                if name != K::Ident {
+                    return None;
+                }
+                // Shorthand still visits both the imported and local names.
+                self.close(
+                    self.mark()?,
+                    start,
+                    if import { A::BindingIdentifier } else { A::IdentifierName },
+                );
+            }
+            self.close(first, start, if import { A::ImportSpecifier } else { A::ExportSpecifier });
+            if self.token.kind() != K::Comma {
+                break;
+            }
+            self.bump()?;
+        }
+        self.expect(K::RCurly)
+    }
+
+    fn exports(&mut self, first: u32) -> Option<A> {
+        if self.token.kind() == K::Star {
+            self.bump()?;
+            self.expect(K::From)?;
+            self.module_source()?;
+            return Some(A::ExportAllDeclaration);
+        }
+        self.specifiers(false)?;
+        if self.token.kind() == K::From {
+            self.bump()?;
+            self.module_source()?;
+            return Some(A::ExportFromDeclaration);
+        }
+        // Only local exports reference a binding. Re-exports keep both names.
+        for i in first as usize..self.nodes.len() {
+            if self.nodes[i].kind == A::ExportSpecifier {
+                let local = self.nodes[i].first as usize;
+                self.nodes[local].kind = A::IdentifierReference;
+            }
+        }
+        Some(A::ExportNamedDeclaration)
+    }
+
     fn program(&mut self, module: bool) -> Option<()> {
         while self.token.kind() != K::Eof {
             let first = self.mark()?;
@@ -90,13 +201,15 @@ impl Direct<'_, '_> {
             }
             let decl_start = self.token.start();
             let kind = match self.token.kind() {
+                K::Import if module && !export => {
+                    self.import()?;
+                    A::ImportDeclaration
+                }
+                K::LCurly | K::Star if export => self.exports(first)?,
                 K::Const | K::Var | K::Let => {
                     self.bump()?;
                     let binding = self.token.start();
-                    if self.token.kind() != K::Ident {
-                        return None;
-                    }
-                    self.leaf(A::BindingIdentifier)?;
+                    self.binding()?;
                     self.expect(K::Eq)?;
                     self.expr(0)?;
                     self.close(first, binding, A::VariableDeclarator);
@@ -113,8 +226,10 @@ impl Direct<'_, '_> {
                 }
                 _ => return None,
             };
-            if self.token.kind() != K::Eof {
-                self.expect(K::Semicolon)?;
+            if self.token.kind() == K::Semicolon {
+                self.bump()?;
+            } else if self.token.kind() != K::Eof && !self.token.is_on_new_line() {
+                return None;
             }
             if export && kind == A::VariableDeclaration {
                 self.close(first, decl_start, kind);

@@ -158,7 +158,7 @@ mod tests {
         let mut tree = CompactTree::default();
         let arena = Allocator::default();
         let scratch = Allocator::default();
-        for prefix in ["", "/* force typed fallback */"] {
+        for prefix in ["", "debugger;"] {
             let text = format!(
                 r#"{prefix}const a = [{}"a\nb", "🐈", true, false, null, 1_000, 2.5];"#,
                 "0,".repeat(130)

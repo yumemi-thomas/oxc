@@ -235,7 +235,7 @@ mod tests {
     fn fallback_discards_partial_nodes_and_preserves_errors() {
         for text in [
             "f(x); const y = ;",
-            "f(/* comment */ x);",
+            "f(/* unfinished",
             "x => { return x; };",
             "const x: string = 'a';",
             "f(); const el = <Tag />;",
@@ -304,6 +304,37 @@ mod tests {
         let invalid = tree.parse(Source::from_bytes(&[0xff], ty, &arena));
         assert!(invalid.fatal_error);
         assert_eq!(tree.nodes(), []);
+    }
+
+    #[test]
+    fn module_declarations() {
+        for text in [
+            "import 'side';",
+            "import X, { y, z as w, default as d, } from 'pkg';",
+            "import * as api from 'api'\napi.run(/* comment */ 42)",
+            "import type { Item } from 'types';",
+            "export * from 'pkg';",
+            "export { x, y as default } from 'm';",
+            "export { x, y as z };",
+            "export {};",
+            "/* header */ export default { x: 1 } // trailing",
+            "const x = 1\nconst y = x\n; y\n(x)",
+        ] {
+            assert!(compare(text, SourceType::ts()), "{text}");
+            for (end, _) in text.char_indices() {
+                compare(&text[..end], SourceType::ts());
+            }
+        }
+        for text in [
+            "import {default} from 'x'",
+            "import X, from 'x'",
+            "export {if}",
+            "import 'x' with {}",
+            "import x from 'x' export {}",
+        ] {
+            assert!(!compare(text, SourceType::mjs()), "{text}");
+        }
+        assert!(!compare("import 'pkg'", SourceType::script()));
     }
 
     #[test]
