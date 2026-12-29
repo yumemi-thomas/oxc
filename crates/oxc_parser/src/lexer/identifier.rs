@@ -47,29 +47,46 @@ fn ascii_identifier_end(bytes: &[u8]) -> (usize, u8) {
     (bytes.len() - rest.len() + len, rest.get(len).copied().unwrap_or(b' '))
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[inline]
+fn class_bits(chunk: &[u8; 17]) -> u64 {
+    use std::arch::aarch64::*;
+    // Bits for $, digits, A-O/a-o, P-Z plus _, p-z respectively.
+    const HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LO: [u8; 16] = [26, 30, 30, 30, 31, 30, 30, 30, 30, 30, 28, 4, 4, 4, 4, 12];
+    // SAFETY: 16-byte loads within arrays, NEON enabled.
+    let bits = unsafe {
+        let v = vld1q_u8(chunk.as_ptr());
+        let hi = vqtbl1q_u8(vld1q_u8(HI.as_ptr()), vshrq_n_u8::<4>(v));
+        let lo = vqtbl1q_u8(vld1q_u8(LO.as_ptr()), vandq_u8(v, vdupq_n_u8(15)));
+        let valid = vtstq_u8(hi, lo);
+        let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(valid));
+        vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles))
+    };
+    bits
+}
+
 /// Exact continuation classes. High nibbles 4 and 6 share a bit.
 #[expect(clippy::inline_always, reason = "specialize the keyword flag in the byte handler")]
 #[inline(always)]
 fn scan_name<const CHECK: bool>(bytes: &[u8]) -> (usize, u8, Kind) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
     if let Some(chunk) = bytes.first_chunk::<17>() {
-        use std::arch::aarch64::*;
-        // Bits for $, digits, A-O/a-o, P-Z plus _, p-z respectively.
-        const HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
-        const LO: [u8; 16] = [26, 30, 30, 30, 31, 30, 30, 30, 30, 30, 28, 4, 4, 4, 4, 12];
-        // SAFETY: 16-byte loads within arrays, NEON enabled.
-        let bits = unsafe {
-            let v = vld1q_u8(chunk.as_ptr());
-            let hi = vqtbl1q_u8(vld1q_u8(HI.as_ptr()), vshrq_n_u8::<4>(v));
-            let lo = vqtbl1q_u8(vld1q_u8(LO.as_ptr()), vandq_u8(v, vdupq_n_u8(15)));
-            let valid = vtstq_u8(hi, lo);
-            let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(valid));
-            vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles))
-        };
+        let bits = class_bits(chunk);
         if bits == u64::MAX {
             // All sixteen bytes are valid, longer than any keyword.
-            let (tail, next) = ascii_identifier_end(&bytes[16..]);
-            return (16 + tail, next, Kind::Ident);
+            // A name of 16+ bytes cannot be a keyword. Reuse the exact
+            // classifier so '_' and digits need no extra iterations.
+            let mut rest = &bytes[16..];
+            while let Some(next) = rest.first_chunk::<17>() {
+                let more = (class_bits(next).trailing_ones() >> 2) as usize;
+                if more < 16 {
+                    return (bytes.len() - rest.len() + more, next[more], Kind::Ident);
+                }
+                rest = &rest[16..];
+            }
+            let (tail, next) = ascii_identifier_end(rest);
+            return (bytes.len() - rest.len() + tail, next, Kind::Ident);
         }
         let len = (bits.trailing_ones() >> 2) as usize;
         let kind = if CHECK {
