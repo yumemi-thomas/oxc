@@ -1274,7 +1274,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 Self::parse_call_argument,
             )
         });
-        self.expect(Kind::RParen);
+        if self.at(Kind::RParen)
+            && let Some(next) = self.lexer.call_punctuation::<false>()
+        {
+            self.advance_to(next);
+        } else {
+            self.expect(Kind::RParen);
+        }
         Expression::new_call_expression(
             self.end_span(lhs_start),
             lhs,
@@ -1290,7 +1296,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         // or an arrow head. Escaped names still need the lexer's decoded text.
         let token = self.cur_token();
         if token.kind() == Kind::Ident && !token.escaped() {
-            if let Some(next) = self.lexer.argument_delimiter() {
+            if let Some(next) = self.lexer.call_punctuation::<true>() {
                 let name = self.ident(self.token_source(&token));
                 self.advance_to(next);
                 return Argument::from(Expression::new_identifier(token.span(), name, self));

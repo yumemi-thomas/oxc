@@ -300,14 +300,20 @@ impl<'a, C: Config> Lexer<'a, C> {
         self.finish_next_inner(kind, end, FinishTokenMode::Push)
     }
 
-    /// Consume only an adjacent call argument delimiter. Both bytes are
-    /// unambiguous single-token punctuators in this lexical goal.
+    /// Consume a single-byte punctuator with no intervening trivia.
+    /// For an argument identifier only a comma or closing parenthesis
+    /// proves that the identifier is the complete expression.
     #[inline]
-    pub(crate) fn argument_delimiter(&mut self) -> Option<Token> {
-        let kind = match self.remaining().as_bytes().first()? {
-            b',' => Kind::Comma,
-            b')' => Kind::RParen,
-            _ => return None,
+    pub(crate) fn call_punctuation<const AFTER_NAME: bool>(&mut self) -> Option<Token> {
+        let byte = *self.remaining().as_bytes().first()?;
+        let kind = if AFTER_NAME {
+            match byte {
+                b',' => Kind::Comma,
+                b')' => Kind::RParen,
+                _ => return None,
+            }
+        } else {
+            byte_handlers::single_byte_token(byte)?
         };
         let start = self.source.position();
         self.source.consume_checked(1)?;
