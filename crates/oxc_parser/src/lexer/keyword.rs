@@ -108,6 +108,37 @@ pub(super) fn match_keyword(bytes: &[u8]) -> Kind {
     }
 }
 
+// For these spellings only the first two bytes and one bit of the fourth
+// distinguish the candidates of any given length. Read that bit before
+// finding the length. Shorter words have two entries, covering both values
+// of the byte beyond their end. Equality still checks every byte and length.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+const fn family(word: u32) -> usize {
+    ((word & 0x0100_ffff).wrapping_mul(1_595_574_971) >> 23) as usize
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+static FAMILIES: [Entry; 512] = {
+    let mut table = [Entry { prefix: 0, suffix_and_len: 0, kind: Kind::Ident }; 512];
+    let mut i = 0;
+    while i < TABLE.len() {
+        let e = TABLE[i];
+        if e.kind.is_any_keyword() {
+            let len = (e.suffix_and_len >> 24) as usize;
+            let head = e.prefix as u32;
+            let mut bit = 0;
+            while bit < if len < 4 { 2 } else { 1 } {
+                let slot = family(head ^ (bit << 24)) ^ len;
+                assert!(matches!(table[slot].kind, Kind::Ident), "keyword family collision");
+                table[slot] = e;
+                bit += 1;
+            }
+        }
+        i += 1;
+    }
+    table
+};
+
 /// Lookup on a 17-byte window in the original input, never on decoded strings.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 #[expect(clippy::inline_always, reason = "pass the prefix mask directly from the name scanner")]
@@ -115,7 +146,7 @@ pub(super) fn match_keyword(bytes: &[u8]) -> Kind {
 #[inline(always)]
 pub(super) fn masked(window: &[u8; 17], len: usize, mask: u64) -> Kind {
     let prefix = u64::from_le_bytes(window[..8].try_into().unwrap()) & mask;
-    let entry = TABLE[slot(prefix)];
+    let entry = FAMILIES[family(u32::from_le_bytes(window[..4].try_into().unwrap())) ^ len];
     // Retain 0, 1, 2, 3 suffix bytes for lengths <=8, 9, 10, 11.
     // Larger lengths cannot match the length byte, so the shift can wrap.
     let keep = (1u32 << ((8 * len.saturating_sub(8)) & 31)) - 1;
