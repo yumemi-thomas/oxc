@@ -31,6 +31,9 @@ mod r#gen;
 mod operator;
 mod options;
 #[cfg(feature = "sourcemap")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+mod scan;
+#[cfg(feature = "sourcemap")]
 mod sourcemap_builder;
 mod str;
 

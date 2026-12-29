@@ -434,6 +434,31 @@ impl<'a> SourcemapBuilder<'a> {
         if delta == 0 {
             return;
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        if delta <= 16
+            && let Some(bytes) = output.last_chunk::<16>()
+        {
+            let hits = crate::scan::special(bytes) & (u64::MAX << (4 * (16 - delta)));
+            if hits == 0 {
+                self.generated_column += delta as u32;
+                self.last_generated_update = len;
+                return;
+            }
+            // A single ASCII line break cannot leave an intervening line
+            // uncovered. Keep the scalar path for CRLF and multi-line runs.
+            let tail = hits.leading_zeros() as usize / 4;
+            if hits.is_power_of_two() && bytes[15 - tail].is_ascii() {
+                self.generated_line += 1;
+                self.generated_column = tail as u32;
+                self.last_generated_update = len;
+                return;
+            }
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
         if delta <= STRIDE
             && let Some(bytes) = output.last_chunk::<STRIDE>()
             && special_bytes(u64::from_le_bytes(*bytes) >> (8 * (STRIDE - delta))) == 0
@@ -503,6 +528,14 @@ impl<'a> SourcemapBuilder<'a> {
     /// Find the first CR, LF, or non-ASCII byte, or return the input length.
     fn find_ascii_line_end(bytes: &[u8]) -> usize {
         let mut offset = 0;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        while let Some(chunk) = bytes[offset..].first_chunk::<16>() {
+            let bits = crate::scan::special(chunk);
+            if bits != 0 {
+                return offset + bits.trailing_zeros() as usize / 4;
+            }
+            offset += 16;
+        }
         while offset + STRIDE <= bytes.len() {
             // Load in little-endian order so the first byte in memory is the least significant,
             // and `trailing_zeros` finds the first matching byte on any host.
@@ -588,7 +621,10 @@ impl<'a> SourcemapBuilder<'a> {
             let mut block = ColumnBlock { base: byte_offset_from_line_start, increments: 0 };
             line_byte_offset += byte_offset_from_line_start;
             let remaining = &content[line_byte_offset as usize..];
-            for (offset, ch) in remaining.char_indices() {
+            let mut anchor = 0;
+            let mut iter = remaining.char_indices();
+            while let Some((relative, ch)) = iter.next() {
+                let offset = anchor + relative;
                 let end = offset + ch.len_utf8();
                 if end / ColumnBlock::LEN != offset / ColumnBlock::LEN {
                     let base = block.base + block.increments.count_ones();
@@ -608,6 +644,32 @@ impl<'a> SourcemapBuilder<'a> {
                     }
                     continue 'lines;
                 }
+
+                // Minified inputs can have long ASCII suffixes after
+                // a single non-ASCII character. Fill complete ASCII blocks
+                // without changing the column representation.
+                if end.is_multiple_of(ColumnBlock::LEN) {
+                    let mut pos = end;
+                    while let Some(bytes) = remaining.as_bytes()[pos..].first_chunk::<16>() {
+                        let a = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                        let b = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+                        if special_bytes(a) | special_bytes(b) != 0 {
+                            break;
+                        }
+                        // Position zero already records the preceding
+                        // character, which might have occupied two units.
+                        // The final ASCII byte ends in the next block.
+                        block.increments |= 0x5555_5554;
+                        let base = block.base + block.increments.count_ones();
+                        columns.push(block);
+                        block = ColumnBlock { base, increments: 1 };
+                        pos += ColumnBlock::LEN;
+                    }
+                    if pos != end {
+                        anchor = pos;
+                        iter = remaining[pos..].char_indices();
+                    }
+                }
             }
 
             columns.push(block);
@@ -621,6 +683,49 @@ impl<'a> SourcemapBuilder<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn mixed_columns_all_alignments() {
+        let mut source = String::new();
+        for n in 0..64 {
+            for br in ["\r", "\n", "\r\n", "\u{2028}", "\u{2029}"] {
+                for ch in ["a", "é", "あ", "🍓", "—", "\u{10ffff}"] {
+                    source.push_str(&" ".repeat(n % 17));
+                    source.push('é');
+                    source.push_str(&"x".repeat(n));
+                    source.push_str(ch);
+                    source.push_str(&"🦀中文á".repeat(n % 8));
+                    source.push_str(br);
+                }
+            }
+        }
+        source.push_str("é€𐐸𐐸𐐸𐐸💻🎃");
+        let mut builder = SourcemapBuilder::new(Path::new("x.js"), &source);
+        let mut expected = Vec::new();
+        let (mut line, mut column) = (0, 0);
+        let mut chars = source.chars().peekable();
+        while let Some(ch) = chars.next() {
+            expected.extend(std::iter::repeat_n((line, column), ch.len_utf8()));
+            if matches!(ch, '\r' | '\n' | LS | PS) {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                    expected.push((line, column + 1));
+                }
+                line += 1;
+                column = 0;
+            } else {
+                column += u32::try_from(ch.len_utf16()).unwrap();
+            }
+        }
+        expected.push((line, column));
+        for (i, xy) in expected.iter().enumerate().chain(expected.iter().enumerate().rev()) {
+            assert_eq!(
+                builder.search_original_line_and_column(u32::try_from(i).unwrap()),
+                *xy,
+                "{i}"
+            );
+        }
+    }
 
     #[test]
     fn builder_ascii() {
