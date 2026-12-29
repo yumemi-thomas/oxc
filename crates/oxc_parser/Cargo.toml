@@ -61,3 +61,9 @@ regular_expression = ["dep:oxc_regular_expression"]
 mutate_tokens = []
 # Expose Lexer for benchmarks
 benchmarking = []
+# Experimental syntax-only tree.
+compact = []
+
+[[example]]
+name = "compact"
+required-features = ["compact"]

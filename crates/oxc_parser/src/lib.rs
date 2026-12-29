@@ -71,6 +71,8 @@ mod ast_builder;
 #[cfg(debug_assertions)]
 mod check_pointers;
 mod comment_attachment;
+#[cfg(feature = "compact")]
+pub mod compact;
 pub mod config;
 mod context;
 mod cursor;
