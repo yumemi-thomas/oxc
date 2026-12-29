@@ -1286,6 +1286,19 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     }
 
     fn parse_call_argument(&mut self) -> Argument<'a> {
+        // An adjacent comma or closing parenthesis rules out an arrow head,
+        // member access or operator. Keep the normal constructors so escapes,
+        // literal diagnostics and token recording behave identically.
+        if matches!(self.lexer.remaining().as_bytes().first(), Some(b',' | b')')) {
+            match self.cur_kind() {
+                Kind::Ident => return Argument::from(self.parse_plain_identifier_expression()),
+                Kind::This => return Argument::from(self.parse_this_expression()),
+                kind if kind.is_literal() => {
+                    return Argument::from(self.parse_literal_expression());
+                }
+                _ => {}
+            }
+        }
         if self.at(Kind::Dot3) {
             Argument::SpreadElement(self.parse_spread_element())
         } else {

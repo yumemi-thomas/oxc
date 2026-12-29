@@ -2302,6 +2302,74 @@ mod test {
     }
 
     #[test]
+    fn atomic_arguments_preserve_spans_and_tokens() {
+        use oxc_ast::ast::Argument;
+        use oxc_span::GetSpan;
+
+        let allocator = Allocator::default();
+        let args = [
+            r"\u0078",
+            "π",
+            "this",
+            "true",
+            "false",
+            "null",
+            "1_000",
+            "0xffn",
+            r#""a\tb""#,
+            "last",
+        ];
+        for callee in ["f", "new F", "f?.", "f<T>"] {
+            let text = format!("{callee}({})", args.join(","));
+            let source = Source::from_str(&text, SourceType::ts(), &allocator);
+            let ret = source.parse_with_config(ParseOptions::default(), config::TokensParserConfig);
+            assert!(ret.diagnostics.is_empty(), "{text}");
+            let Statement::ExpressionStatement(stmt) = &ret.program.body[0] else { unreachable!() };
+            let arguments = match &stmt.expression {
+                Expression::CallExpression(call) => &call.arguments,
+                Expression::NewExpression(call) => &call.arguments,
+                Expression::ChainExpression(chain) => {
+                    let oxc_ast::ast::ChainElement::CallExpression(call) = &chain.expression else {
+                        unreachable!()
+                    };
+                    &call.arguments
+                }
+                _ => unreachable!(),
+            };
+            let start = ret.tokens.iter().position(|t| t.kind() == Kind::LParen).unwrap() + 1;
+            assert_eq!(arguments.len(), args.len());
+            for (i, (arg, raw)) in arguments.iter().zip(args).enumerate() {
+                assert_eq!(arg.span().source_text(&text), raw);
+                assert_eq!(ret.tokens[start + i * 2].span(), arg.span());
+                assert_eq!(
+                    ret.tokens[start + i * 2 + 1].kind(),
+                    if i + 1 == args.len() { Kind::RParen } else { Kind::Comma }
+                );
+            }
+            let Argument::Identifier(id) = &arguments[0] else { unreachable!() };
+            assert_eq!(id.name.as_str(), "x");
+        }
+    }
+
+    #[test]
+    fn call_argument_continuations_and_recovery() {
+        let allocator = Allocator::default();
+        for text in [
+            "f(x => x, a.b, b?.(x), x + 1, ...rest,)",
+            "f(x as T, a!, g<T>(), /a/.test(x), (a,b))",
+            "f(/*#__PURE__*/g(), a /* gap */, b\n, c )",
+            "f(x, /* comment */ this, 1, true, null, 'a',)",
+        ] {
+            let ret = Source::from_str(text, SourceType::ts(), &allocator).parse();
+            assert!(ret.diagnostics.is_empty(), "{text}");
+        }
+        for text in ["f(a,,b)", "f(x, y", "f(x =>,)", "f(0x,)", "new F(...,)"] {
+            let ret = Source::from_str(text, SourceType::ts(), &allocator).parse();
+            assert!(!ret.diagnostics.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
     fn tokens_after_unambiguous_await_reparse() {
         for source_text in [
             "await /x/u; export {};",
