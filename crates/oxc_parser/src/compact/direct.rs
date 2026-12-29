@@ -357,6 +357,15 @@ impl Direct<'_, '_> {
         match self.token.kind() {
             K::Ident | K::Module => self.leaf(A::IdentifierReference)?,
             K::This => self.leaf(A::ThisExpression)?,
+            // In primary position a slash starts a pattern. In the infix
+            // loop the same tokens still mean division or divide-assignment.
+            kind @ (K::Slash | K::SlashEq) => {
+                self.token = self.lexer.next_regex(kind).0;
+                if !self.lexer.errors.is_empty() {
+                    return None;
+                }
+                self.leaf(A::RegExpLiteral)?;
+            }
             K::Str => self.leaf(A::StringLiteral)?,
             K::True | K::False => self.leaf(A::BooleanLiteral)?,
             K::Null => self.leaf(A::NullLiteral)?,

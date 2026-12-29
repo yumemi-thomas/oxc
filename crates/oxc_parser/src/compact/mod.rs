@@ -241,7 +241,7 @@ mod tests {
             "f(); const el = <Tag />;",
             "f('unterminated",
             "export default { a: ];",
-            "const x = /a/g;",
+            "const x = /a/gg;",
             "const x = [,,];",
         ] {
             assert!(!compare(text, SourceType::tsx()), "{text}");
@@ -304,6 +304,24 @@ mod tests {
         let invalid = tree.parse(Source::from_bytes(&[0xff], ty, &arena));
         assert!(invalid.fatal_error);
         assert_eq!(tree.nodes(), []);
+    }
+
+    #[test]
+    fn regex_and_division() {
+        for text in [
+            r"const re = /[/]a\\d+/gi;",
+            r"export default { re: /a\/b/, other: /=x/ };",
+            "x /= /abc/.test(y) ? a / b : c;",
+            "const a = /a/ / /b/.exec(x);",
+        ] {
+            assert!(compare(text, SourceType::mjs()), "{text}");
+            for (end, _) in text.char_indices() {
+                compare(&text[..end], SourceType::mjs());
+            }
+        }
+        for text in ["const x = /a/gg", "const x = /[a/", "const x = /a/z", "x = /a\nb/"] {
+            assert!(!compare(text, SourceType::mjs()), "{text}");
+        }
     }
 
     #[test]
