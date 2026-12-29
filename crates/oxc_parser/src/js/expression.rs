@@ -1266,27 +1266,14 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         //   AssignmentExpression[+In, ?Yield, ?Await]
         let opening_span = self.cur_token().span();
         self.expect(Kind::LParen);
-        // Empty calls and single identifier arguments need no list collector.
-        // Keep comments on the normal path so their attachments are preserved.
-        let call_arguments = if self.at(Kind::RParen) {
-            ArenaVec::new_in(self)
-        } else if self.at(Kind::Ident)
-            && !self.cur_token().follows_comment()
-            && self.lexer.remaining().starts_with(')')
-        {
-            let argument = Argument::from(self.parse_plain_identifier_expression());
-            ArenaVec::from_value_in(argument, self)
-        } else {
-            self.context(Context::In, Context::Decorator, |p| {
-                p.parse_delimited_list(
-                    Kind::RParen,
-                    Kind::Comma,
-                    opening_span,
-                    Self::parse_call_argument,
-                )
-                .0
-            })
-        };
+        let (call_arguments, _) = self.context(Context::In, Context::Decorator, |p| {
+            p.parse_delimited_list(
+                Kind::RParen,
+                Kind::Comma,
+                opening_span,
+                Self::parse_call_argument,
+            )
+        });
         self.expect(Kind::RParen);
         Expression::new_call_expression(
             self.end_span(lhs_start),
