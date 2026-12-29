@@ -55,15 +55,14 @@ fn class_bits(chunk: &[u8; 17]) -> u64 {
     const HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
     const LO: [u8; 16] = [26, 30, 30, 30, 31, 30, 30, 30, 30, 30, 28, 4, 4, 4, 4, 12];
     // SAFETY: 16-byte loads within arrays, NEON enabled.
-    let bits = unsafe {
+    unsafe {
         let v = vld1q_u8(chunk.as_ptr());
         let hi = vqtbl1q_u8(vld1q_u8(HI.as_ptr()), vshrq_n_u8::<4>(v));
         let lo = vqtbl1q_u8(vld1q_u8(LO.as_ptr()), vandq_u8(v, vdupq_n_u8(15)));
         let valid = vtstq_u8(hi, lo);
         let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(valid));
         vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles))
-    };
-    bits
+    }
 }
 
 /// Exact continuation classes. High nibbles 4 and 6 share a bit.
@@ -74,7 +73,6 @@ fn scan_name<const CHECK: bool>(bytes: &[u8]) -> (usize, u8, Kind) {
     if let Some(chunk) = bytes.first_chunk::<17>() {
         let bits = class_bits(chunk);
         if bits == u64::MAX {
-            // All sixteen bytes are valid, longer than any keyword.
             // A name of 16+ bytes cannot be a keyword. Reuse the exact
             // classifier so '_' and digits need no extra iterations.
             let mut rest = &bytes[16..];
@@ -108,6 +106,40 @@ pub(super) fn is_identifier_start_ascii_byte(byte: u8) -> bool {
 }
 
 impl<'a, C: Config> Lexer<'a, C> {
+    /// After a parser-confirmed dot, take an unescaped ASCII IdentifierName
+    /// and exactly one independent punctuation token. Any failure leaves the
+    /// lexer untouched. No name kind escapes this step. This matters for a
+    /// property like `obj.return`, whose actual token would be a keyword.
+    #[inline]
+    pub(crate) fn property_and_suffix(&mut self) -> Option<(Span, &'a str, Token)> {
+        if self.config.tokens() {
+            return None;
+        }
+        debug_assert_eq!(self.pending, PendingToken::NONE);
+        let src = self.source.remaining();
+        let bytes = src.as_bytes();
+        if !is_identifier_start_ascii_byte(*bytes.first()?) {
+            return None;
+        }
+        let (n, byte, _) = scan_name::<false>(bytes);
+        // EOF is represented by a space, which fails both guards. A dot
+        // followed by an ASCII name cannot be a fraction or an ellipsis.
+        let kind = if byte == b'.' && is_identifier_start_ascii_byte(*bytes.get(n + 1)?) {
+            Kind::Dot
+        } else {
+            super::byte_handlers::single_byte_token(byte)?
+        };
+        let text = src.get(..n)?;
+        let start = self.source.offset();
+        self.source.consume_checked(n + 1)?;
+        let end = self.source.offset() - 1;
+        // Two adjacent tokens with no trivia would clear annotation ranges
+        // twice, then leave only the suffix in the previous-token slot.
+        self.trivia_builder.clear_annotation_comments();
+        let token = Token::new(kind, end, end + 1, PendingToken::NONE);
+        Some((Span::new(start, end), text, self.record_token_without_comments(token)))
+    }
+
     /// Consume an identifier starting with an ASCII byte and return its kind and end position.
     /// `CHECK_KEYWORD` may be false only for starting bytes that cannot begin a keyword.
     ///

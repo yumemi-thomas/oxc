@@ -207,6 +207,17 @@ impl<'a> LexerSource<'a> {
         self.ptr = pos.ptr;
     }
 
+    /// Move by an in-bounds number of bytes ending on a UTF-8 boundary.
+    /// Use the original pointer, preserving its provenance across rewinds.
+    #[inline]
+    pub(super) fn consume_checked(&mut self, bytes: usize) -> Option<()> {
+        if !self.remaining().is_char_boundary(bytes) {
+            return None;
+        }
+        self.ptr = self.ptr.wrapping_add(bytes);
+        Some(())
+    }
+
     /// Advance `LexerSource`'s cursor to end.
     #[inline]
     pub(super) fn advance_to_end(&mut self) {

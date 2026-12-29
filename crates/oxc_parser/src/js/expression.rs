@@ -998,6 +998,21 @@ impl<'a, C: Config> ParserImpl<'a, C> {
 
             match self.cur_kind() {
                 Kind::Dot => {
+                    if !is_unparenthesized_instantiation(&lhs, lhs_start)
+                        && let Some((span, text, next)) = self.lexer.property_and_suffix()
+                    {
+                        self.prev_token_end = span.end;
+                        self.token = next;
+                        let name = IdentifierName::new(span, self.ident(text), self);
+                        lhs = Expression::from(MemberExpression::new_static_member_expression(
+                            self.end_span(lhs_start),
+                            lhs,
+                            name,
+                            false,
+                            self,
+                        ));
+                        continue;
+                    }
                     self.bump_any();
                     self.error_if_unparenthesized_instantiation_expression(&lhs, lhs_start);
                     lhs = self.parse_static_member_expression(lhs_start, lhs, false);

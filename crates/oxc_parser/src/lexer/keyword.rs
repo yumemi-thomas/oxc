@@ -125,7 +125,8 @@ static FAMILIES: [Entry; 512] = {
         let e = TABLE[i];
         if e.kind.is_any_keyword() {
             let len = (e.suffix_and_len >> 24) as usize;
-            let head = e.prefix as u32;
+            let [a, b, c, d, ..] = e.prefix.to_le_bytes();
+            let head = u32::from_le_bytes([a, b, c, d]);
             let mut bit = 0;
             while bit < if len < 4 { 2 } else { 1 } {
                 let slot = family(head ^ (bit << 24)) ^ len;
