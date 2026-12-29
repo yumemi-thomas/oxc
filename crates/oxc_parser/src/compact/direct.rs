@@ -13,7 +13,41 @@ use crate::js::operator::{
 use crate::{Kind as K, Lexer, Token, ValidSource, config::NoTokensLexerConfig};
 use oxc_syntax::{operator::LogicalOperator, precedence::Precedence as P};
 
-pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool {
+/// The recognizer needs the previous node for grammar decisions, even
+/// when benchmarking without a retained syntax tree.
+pub(super) trait Output {
+    fn len(&self) -> usize;
+    fn push(&mut self, node: Node);
+    fn last(&self) -> Option<&Node>;
+    fn last_mut(&mut self) -> Option<&mut Node>;
+    fn local_exports(&mut self, first: usize);
+    fn literal(&mut self, _lexer: &Lexer<'_, NoTokensLexerConfig>, _token: Token) {}
+}
+
+impl Output for Vec<Node> {
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+    fn push(&mut self, node: Node) {
+        Self::push(self, node);
+    }
+    fn last(&self) -> Option<&Node> {
+        self.as_slice().last()
+    }
+    fn last_mut(&mut self) -> Option<&mut Node> {
+        self.as_mut_slice().last_mut()
+    }
+    fn local_exports(&mut self, first: usize) {
+        for i in first..self.len() {
+            if self[i].kind == A::ExportSpecifier {
+                let local = self[i].first as usize;
+                self[local].kind = A::IdentifierReference;
+            }
+        }
+    }
+}
+
+pub(super) fn parse<'a>(nodes: &mut impl Output, source: &ValidSource<'a>) -> bool {
     let ty = source.source_type();
     if ty.is_typescript_definition() {
         return false;
@@ -28,15 +62,15 @@ pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool
     })
 }
 
-struct Direct<'a, 't> {
+struct Direct<'a, 't, O> {
     lexer: Lexer<'a, NoTokensLexerConfig>,
     token: Token,
-    nodes: &'t mut Vec<Node>,
+    nodes: &'t mut O,
     end: u32,
     typescript: bool,
 }
 
-impl Direct<'_, '_> {
+impl<O: Output> Direct<'_, '_, O> {
     fn mark(&self) -> Option<u32> {
         u32::try_from(self.nodes.len()).ok()
     }
@@ -72,6 +106,9 @@ impl Direct<'_, '_> {
     }
 
     fn leaf(&mut self, kind: A) -> Option<()> {
+        if matches!(kind, A::StringLiteral | A::NumericLiteral) {
+            self.nodes.literal(&self.lexer, self.token);
+        }
         let first = self.mark()?;
         let start = self.token.start();
         self.bump()?;
@@ -182,12 +219,7 @@ impl Direct<'_, '_> {
             return Some(A::ExportFromDeclaration);
         }
         // Only local exports reference a binding. Re-exports keep both names.
-        for i in first as usize..self.nodes.len() {
-            if self.nodes[i].kind == A::ExportSpecifier {
-                let local = self.nodes[i].first as usize;
-                self.nodes[local].kind = A::IdentifierReference;
-            }
-        }
+        self.nodes.local_exports(first as usize);
         Some(A::ExportNamedDeclaration)
     }
 

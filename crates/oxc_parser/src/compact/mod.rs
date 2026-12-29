@@ -4,6 +4,9 @@
 //! Keep the original source for spelling and punctuation. This representation omits
 //! decoded values, comments, semantic IDs and module records.
 
+#[cfg(feature = "benchmarking")]
+#[doc(hidden)]
+pub mod ablation;
 mod direct;
 mod literals;
 mod traversal;
@@ -212,6 +215,8 @@ mod tests {
             expected.project(&ret.program);
         }
         assert_eq!(actual.nodes(), expected.nodes(), "{text}");
+        #[cfg(feature = "benchmarking")]
+        super::ablation::verify(text, ty, &expected, &status);
         status.direct
     }
 
