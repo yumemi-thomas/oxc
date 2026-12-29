@@ -5,6 +5,8 @@
 //! decoded values, operator fields, comments, semantic IDs and module records.
 
 mod direct;
+mod traversal;
+pub use traversal::SiblingIndex;
 
 use oxc_ast::{AstKind, AstType, ast::Program};
 use oxc_ast_visit::Visit;
