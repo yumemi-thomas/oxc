@@ -40,7 +40,7 @@ static PRECEDENCE_TABLE: [Option<Precedence>; 256] = {
 };
 
 #[inline]
-pub fn kind_to_precedence(kind: Kind) -> Option<Precedence> {
+pub const fn kind_to_precedence(kind: Kind) -> Option<Precedence> {
     PRECEDENCE_TABLE[kind as usize]
 }
 

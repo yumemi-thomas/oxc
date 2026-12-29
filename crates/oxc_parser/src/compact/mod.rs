@@ -342,4 +342,45 @@ mod tests {
             assert!(!compare(text, SourceType::mjs()), "{text}");
         }
     }
+
+    #[test]
+    fn operator_pairs_match_typed_precedence_and_recovery() {
+        let operators = [
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "**",
+            "<<",
+            ">>",
+            ">>>",
+            "==",
+            "===",
+            "!=",
+            "!==",
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "in",
+            "instanceof",
+            "&",
+            "|",
+            "^",
+            "&&",
+            "||",
+            "??",
+            "=",
+            "+=",
+            "&&=",
+            "??=",
+        ];
+        for left in operators {
+            for right in operators {
+                let text = format!("const v = a {left} b {right} c;");
+                compare(&text, SourceType::mjs());
+            }
+        }
+    }
 }
