@@ -2279,6 +2279,27 @@ mod test {
     }
 
     #[test]
+    fn single_identifier_call_argument_keeps_raw_span_and_decoded_name() {
+        use oxc_ast::ast::Argument;
+
+        let allocator = Allocator::default();
+        for raw in ["x", r"\u0078"] {
+            let text = format!("f({raw})");
+            let source = Source::from_str(&text, SourceType::mjs(), &allocator);
+            let ret = source.parse_with_config(ParseOptions::default(), config::TokensParserConfig);
+            assert!(ret.diagnostics.is_empty());
+            let Statement::ExpressionStatement(stmt) = &ret.program.body[0] else { unreachable!() };
+            let Expression::CallExpression(call) = &stmt.expression else { unreachable!() };
+            let [Argument::Identifier(arg)] = call.arguments.as_slice() else { unreachable!() };
+            assert_eq!(arg.name.as_str(), "x");
+            assert_eq!(arg.span.source_text(&text), raw);
+            assert_eq!(ret.tokens.len(), 4);
+            assert_eq!(ret.tokens[2].span(), arg.span);
+            assert_eq!(ret.tokens[3].kind(), Kind::RParen);
+        }
+    }
+
+    #[test]
     fn tokens_after_unambiguous_await_reparse() {
         for source_text in [
             "await /x/u; export {};",
