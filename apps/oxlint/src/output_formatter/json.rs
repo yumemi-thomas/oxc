@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet;
 use serde::Serialize;
 
 use oxc_diagnostics::{
-    Error, JSONReportHandler,
+    Diagnostic, Error, JSONReportHandler,
     reporter::{DiagnosticReporter, DiagnosticResult},
 };
 use oxc_linter::{RuleCategory, rules::RULES};
@@ -73,13 +73,12 @@ impl InternalFormatter for JsonOutputFormatter {
 
     fn lint_command_info(&self, lint_command_info: &super::LintCommandInfo) -> Option<String> {
         let mut output = String::from(r#"{ "diagnostics": ["#);
-        let handler = JSONReportHandler::new();
-        for (index, diagnostic) in self.reporter.0.take().into_iter().enumerate() {
-            if index != 0 {
-                output.push_str(",\n");
-            }
-            handler.render_report(&mut output, diagnostic.as_ref()).unwrap();
-        }
+        JSONReportHandler::new()
+            .render_reports(
+                &mut output,
+                self.reporter.0.take().iter().map(|error| error.as_ref() as &dyn Diagnostic),
+            )
+            .unwrap();
         let number_of_rules =
             lint_command_info.number_of_rules.map_or("null".to_string(), |x| x.to_string());
         let start_time = lint_command_info.start_time.as_secs_f64();
