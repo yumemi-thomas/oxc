@@ -229,7 +229,7 @@ mod tests {
         for text in [
             "f(x); const y = ;",
             "f(/* comment */ x);",
-            "x => x + 1;",
+            "x => { return x; };",
             "const x: string = 'a';",
             "f(); const el = <Tag />;",
             "f('unterminated",
@@ -316,5 +316,23 @@ mod tests {
             assert!(!compare(text, SourceType::mjs()), "{text}");
         }
         assert!(!compare("f<T>(x);", SourceType::ts()));
+    }
+
+    #[test]
+    fn arrow_parameter_and_optional_segments() {
+        for text in [
+            "x => x + 1;",
+            "const fn1 = x => y => x * y;",
+            "xs.map(x => x?.tag ?? null);",
+            "var result = config?.items?.[i]?.load?.(x) ?? fallback;",
+            "a?.b.c(d)[i].return;",
+            "a?.(x).π?.default();",
+            "const x = (a?.b).c;",
+        ] {
+            assert!(compare(text, SourceType::mjs()), "{text}");
+        }
+        for text in ["a?.b = x", "a?.", "x\n=> x", "x => {}", "x.y => z", "a?.[i"] {
+            assert!(!compare(text, SourceType::mjs()), "{text}");
+        }
     }
 }

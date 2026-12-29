@@ -147,6 +147,28 @@ impl Direct<'_, '_> {
             self.primary(first, start, depth)?;
         }
 
+        // A single bare identifier is also a complete arrow parameter. Reuse
+        // the leaf, changing only its role once the arrow resolves the ambiguity.
+        if self.token.kind() == K::Arrow {
+            if minimum != P::Assign as u8
+                || token != K::Ident
+                || self.token.is_on_new_line()
+                || self.nodes.last()?.kind != A::IdentifierReference
+            {
+                return None;
+            }
+            self.nodes.last_mut()?.kind = A::BindingIdentifier;
+            self.close(first, start, A::FormalParameter);
+            self.close(first, start, A::FormalParameters);
+            self.bump()?;
+            if self.token.kind() == K::LCurly {
+                return None;
+            }
+            self.expr(depth + 1)?;
+            self.close(first, start, A::ArrowFunctionExpression);
+            return Some(());
+        }
+
         loop {
             let token = self.token.kind();
             if token == K::Question && minimum <= P::Conditional as u8 {
@@ -240,28 +262,50 @@ impl Direct<'_, '_> {
             }
             _ => return None,
         }
+        let mut chain = false;
         loop {
-            match self.token.kind() {
-                K::Dot => {
-                    self.bump()?;
-                    if !self.token.kind().is_identifier_name() {
-                        return None;
+            let optional = self.token.kind() == K::QuestionDot;
+            let kind = match self.token.kind() {
+                K::Dot | K::QuestionDot => {
+                    chain |= optional;
+                    if let Some((span, _, next)) = self.lexer.property_and_suffix() {
+                        self.end = span.end;
+                        self.token = next;
+                        self.close(self.mark()?, span.start, A::IdentifierName);
+                        A::StaticMemberExpression
+                    } else {
+                        self.bump()?;
+                        match self.token.kind() {
+                            K::LBrack | K::LParen if optional => self.call_or_index(depth)?,
+                            name if name.is_identifier_name() => {
+                                self.leaf(A::IdentifierName)?;
+                                A::StaticMemberExpression
+                            }
+                            _ => return None,
+                        }
                     }
-                    self.leaf(A::IdentifierName)?;
-                    self.close(first, start, A::StaticMemberExpression);
                 }
-                K::LParen => {
-                    self.list(K::RParen, depth)?;
-                    self.close(first, start, A::CallExpression);
-                }
-                K::LBrack => {
-                    self.bump()?;
-                    self.expr(depth + 1)?;
-                    self.expect(K::RBrack)?;
-                    self.close(first, start, A::ComputedMemberExpression);
-                }
-                _ => return Some(()),
-            }
+                K::LParen | K::LBrack => self.call_or_index(depth)?,
+                _ => break,
+            };
+            self.close(first, start, kind);
+            self.nodes.last_mut()?.optional = optional;
+        }
+        if chain {
+            self.close(first, start, A::ChainExpression);
+        }
+        Some(())
+    }
+
+    fn call_or_index(&mut self, depth: u32) -> Option<A> {
+        if self.token.kind() == K::LParen {
+            self.list(K::RParen, depth)?;
+            Some(A::CallExpression)
+        } else {
+            self.expect(K::LBrack)?;
+            self.expr(depth + 1)?;
+            self.expect(K::RBrack)?;
+            Some(A::ComputedMemberExpression)
         }
     }
 

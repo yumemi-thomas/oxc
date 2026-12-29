@@ -25,6 +25,9 @@ impl CompactTree {
 
     /// Spend four bytes per node to iterate children in source order without
     /// allocating a temporary vector per lookup. Construction is linear.
+    ///
+    /// # Panics
+    /// Panics if a child index exceeds the 32-bit node index range.
     pub fn sibling_index(&self) -> SiblingIndex<'_> {
         let mut next = vec![0; self.nodes.len()];
         for parent in 0..self.nodes.len() {

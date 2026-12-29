@@ -11,7 +11,7 @@ mod expression;
 mod function;
 mod module;
 mod object;
-pub(crate) mod operator;
+pub mod operator;
 mod statement;
 
 pub use cover::CoverElement;
