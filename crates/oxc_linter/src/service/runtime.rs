@@ -22,7 +22,7 @@ use oxc_allocator::{Allocator, AllocatorGuard, AllocatorPool, ArenaBox};
 use oxc_diagnostics::{DiagnosticSender, DiagnosticService, Error, OxcDiagnostic};
 use oxc_parser::{ParseOptions, Source, Token, config::RuntimeParserConfig};
 use oxc_resolver::Resolver;
-use oxc_semantic::{Semantic, SemanticBuilder};
+use oxc_semantic::{Semantic, SemanticBuilder, Stats};
 use oxc_span::{SourceType, VALID_EXTENSIONS};
 use oxc_str::CompactStr;
 
@@ -1484,7 +1484,13 @@ impl Runtime {
         // so skip the AST nodes and control flow graph, which only rules read.
         let semantic_builder =
             if is_linted { SemanticBuilder::new_linter() } else { SemanticBuilder::new_compiler() };
+        // Use the fresh parser's node IDs to avoid walking the AST just to size the tables.
+        // Speculative parses can leave gaps, so cap the estimate. The scope, symbol and
+        // reference ratios are capacity hints only. All tables grow as needed.
+        let nodes = ret.program.next_node_id.get().min(1 << 23);
+        let stats = Stats::new(nodes, nodes / 14 + 4, nodes / 10 + 4, nodes / 4 + 4);
         let semantic_ret = semantic_builder
+            .with_stats(stats)
             .with_check_syntax_error(check_syntax_errors)
             .build(source.allocator().alloc(ret.program));
 
