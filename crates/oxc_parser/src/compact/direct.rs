@@ -13,26 +13,6 @@ use crate::js::operator::{
 use crate::{Kind as K, Lexer, Token, ValidSource, config::NoTokensLexerConfig};
 use oxc_syntax::{operator::LogicalOperator, precedence::Precedence as P};
 
-// Delimiters have zero binding power. One lookup exits for both a finished
-// expression and a weaker operator. Derive binary precedence from Oxc's table.
-static CONTINUATION: [u8; 256] = {
-    let mut levels = [0; 256];
-    let mut i = 0;
-    while i < K::VARIANTS.len() {
-        let kind = K::VARIANTS[i];
-        levels[kind as usize] = match kind {
-            K::Question => P::Conditional as u8,
-            k if k.is_assignment_operator() => P::Assign as u8,
-            k => match kind_to_precedence(k) {
-                Some(p) => p as u8,
-                None => 0,
-            },
-        };
-        i += 1;
-    }
-    levels
-};
-
 pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool {
     let ty = source.source_type();
     if ty.is_typescript_definition() {
@@ -191,11 +171,7 @@ impl Direct<'_, '_> {
 
         loop {
             let token = self.token.kind();
-            let level = CONTINUATION[token as usize];
-            if level < minimum {
-                return Some(());
-            }
-            if level == P::Conditional as u8 {
+            if token == K::Question && minimum <= P::Conditional as u8 {
                 self.bump()?;
                 self.expr(depth + 1)?;
                 self.expect(K::Colon)?;
@@ -203,7 +179,7 @@ impl Direct<'_, '_> {
                 self.close(first, start, A::ConditionalExpression);
                 return Some(());
             }
-            if level == P::Assign as u8 {
+            if token.is_assignment_operator() && minimum <= P::Assign as u8 {
                 if !matches!(
                     self.nodes.last()?.kind,
                     A::IdentifierReference
@@ -222,6 +198,10 @@ impl Direct<'_, '_> {
                 );
                 return Some(());
             }
+            let Some(precedence) = kind_to_precedence(token) else { return Some(()) };
+            if (precedence as u8) < minimum {
+                return Some(());
+            }
             // Angle brackets can introduce type arguments. Leave those and
             // TS assertions to the full parser, including their diagnostics.
             if matches!(token, K::As | K::Satisfies)
@@ -232,7 +212,7 @@ impl Direct<'_, '_> {
             }
             let left = self.nodes.last()?.operator;
             self.bump()?;
-            let right_min = level + u8::from(token != K::Star2);
+            let right_min = precedence as u8 + u8::from(!precedence.is_right_associative());
             self.expression(depth + 1, right_min)?;
             if token.is_logical_operator() {
                 let op = map_logical_operator(token);
