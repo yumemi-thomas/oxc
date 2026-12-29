@@ -107,3 +107,21 @@ pub(super) fn match_keyword(bytes: &[u8]) -> Kind {
         Kind::Ident
     }
 }
+
+/// Lookup on a 17-byte window in the original input, never on decoded strings.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[expect(clippy::inline_always, reason = "pass the prefix mask directly from the name scanner")]
+#[expect(clippy::needless_bitwise_bool, reason = "compare both independent packed fields eagerly")]
+#[inline(always)]
+pub(super) fn masked(window: &[u8; 17], len: usize, mask: u64) -> Kind {
+    let prefix = u64::from_le_bytes(window[..8].try_into().unwrap()) & mask;
+    let entry = TABLE[slot(prefix)];
+    // Retain 0, 1, 2, 3 suffix bytes for lengths <=8, 9, 10, 11.
+    // Larger lengths cannot match the length byte, so the shift can wrap.
+    let keep = (1u32 << ((8 * len.saturating_sub(8)) & 31)) - 1;
+    let suffix = u32::from_le_bytes(window[8..12].try_into().unwrap()) & keep;
+    // Both callers have proved that the first non-name byte is within 16 bytes.
+    #[expect(clippy::cast_possible_truncation)]
+    let tag = suffix | ((len as u32) << 24);
+    if (entry.prefix == prefix) & (entry.suffix_and_len == tag) { entry.kind } else { Kind::Ident }
+}

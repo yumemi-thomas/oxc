@@ -47,6 +47,44 @@ fn ascii_identifier_end(bytes: &[u8]) -> (usize, u8) {
     (bytes.len() - rest.len() + len, rest.get(len).copied().unwrap_or(b' '))
 }
 
+/// Exact continuation classes. High nibbles 4 and 6 share a bit.
+#[expect(clippy::inline_always, reason = "specialize the keyword flag in the byte handler")]
+#[inline(always)]
+fn scan_name<const CHECK: bool>(bytes: &[u8]) -> (usize, u8, Kind) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    if let Some(chunk) = bytes.first_chunk::<17>() {
+        use std::arch::aarch64::*;
+        // Bits for $, digits, A-O/a-o, P-Z plus _, p-z respectively.
+        const HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
+        const LO: [u8; 16] = [26, 30, 30, 30, 31, 30, 30, 30, 30, 30, 28, 4, 4, 4, 4, 12];
+        // SAFETY: 16-byte loads within arrays, NEON enabled.
+        let bits = unsafe {
+            let v = vld1q_u8(chunk.as_ptr());
+            let hi = vqtbl1q_u8(vld1q_u8(HI.as_ptr()), vshrq_n_u8::<4>(v));
+            let lo = vqtbl1q_u8(vld1q_u8(LO.as_ptr()), vandq_u8(v, vdupq_n_u8(15)));
+            let valid = vtstq_u8(hi, lo);
+            let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(valid));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles))
+        };
+        if bits == u64::MAX {
+            // All sixteen bytes are valid, longer than any keyword.
+            let (tail, next) = ascii_identifier_end(&bytes[16..]);
+            return (16 + tail, next, Kind::Ident);
+        }
+        let len = (bits.trailing_ones() >> 2) as usize;
+        let kind = if CHECK {
+            keyword::masked(chunk, len, u64::MAX >> (8 * 8usize.saturating_sub(len)))
+        } else {
+            Kind::Ident
+        };
+        return (len, chunk[len], kind);
+    }
+    let (tail, next) = ascii_identifier_end(&bytes[1..]);
+    let len = tail + 1;
+    let kind = if CHECK { keyword::match_keyword(&bytes[..len]) } else { Kind::Ident };
+    (len, next, kind)
+}
+
 #[inline]
 pub(super) fn is_identifier_start_ascii_byte(byte: u8) -> bool {
     ASCII_ID_START_TABLE.matches(byte)
@@ -131,15 +169,10 @@ impl<'a, C: Config> Lexer<'a, C> {
         &mut self,
         start_pos: SourcePosition<'a>,
     ) -> Token {
-        // Advance past 1st byte.
-        // SAFETY: Caller guarantees not at EOF, and next byte is ASCII.
-        let after_first = unsafe { start_pos.add(1) };
-
-        let bytes = self.source.str_from_pos_to_end(after_first).as_bytes();
-        let (len, next_byte) = ascii_identifier_end(bytes);
-        // SAFETY: Only ASCII identifier bytes were skipped, so this is in bounds
-        // and on a UTF-8 character boundary.
-        self.source.set_position(unsafe { after_first.add(len) });
+        let bytes = self.source.str_from_pos_to_end(start_pos).as_bytes();
+        let (len, next_byte, kind) = scan_name::<CHECK_KEYWORD>(bytes);
+        // SAFETY: Both paths only advance over ASCII identifier bytes.
+        self.source.set_position(unsafe { start_pos.add(len) });
 
         // Unicode characters and escapes are uncommon. Handle both in one cold call.
         if !next_byte.is_ascii() || next_byte == b'\\' {
@@ -148,13 +181,6 @@ impl<'a, C: Config> Lexer<'a, C> {
         }
 
         let end = self.source.position();
-        let kind = if CHECK_KEYWORD {
-            // SAFETY: The scanner only moves forwards from the saved identifier start.
-            let id = unsafe { self.source.str_from_pos_to_current_unchecked(start_pos) };
-            keyword::match_keyword(id.as_bytes())
-        } else {
-            Kind::Ident
-        };
         if ON_NEW_LINE {
             self.finish_fresh_token_on_new_line(kind, start_pos, end)
         } else {
@@ -402,5 +428,62 @@ impl<'a, C: Config> Lexer<'a, C> {
         self.error(diagnostics::invalid_character(c, Span::new(start, self.offset())));
         self.advance_to_end();
         Kind::Eof
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::{Kind, keyword, scan_name};
+
+    fn check(bytes: &[u8]) {
+        let first = bytes[0];
+        assert!(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'));
+        let len = bytes
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+            .count();
+        let expected = keyword::match_keyword(&bytes[..len]);
+        let end = bytes.get(len).copied().unwrap_or(b' ');
+        assert_eq!(scan_name::<true>(bytes), (len, end, expected), "{bytes:?}");
+        assert_eq!(scan_name::<false>(bytes), (len, end, Kind::Ident), "{bytes:?}");
+    }
+
+    #[test]
+    fn all_spellings_and_spoiled_prefixes() {
+        for kind in Kind::VARIANTS.iter().copied().filter(|k| k.is_any_keyword()) {
+            let bytes = kind.to_str().as_bytes();
+            assert_eq!(keyword::match_keyword(bytes), kind);
+            for size in [bytes.len(), 15, 16, 17, 18, 31, 32, 33] {
+                let mut a = [b'/'; 33];
+                a[..bytes.len()].copy_from_slice(bytes);
+                check(&a[..size]);
+                for i in 0..=bytes.len() {
+                    for b in [b'a', b'A', b'z', b'$', b'_'] {
+                        let old = a[i];
+                        a[i] = b;
+                        check(&a[..size]);
+                        a[i] = old;
+                    }
+                }
+                for b in 0..=u8::MAX {
+                    a[bytes.len()] = b;
+                    check(&a[..size]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_terminators_and_residues() {
+        for size in [2, 16, 17, 18, 31, 32, 33, 48, 49, 64, 65] {
+            let mut a = [b'k'; 65];
+            for i in 1..size {
+                for b in 0..=u8::MAX {
+                    a[i] = b;
+                    check(&a[..size]);
+                }
+                a[i] = b'k';
+            }
+        }
     }
 }

@@ -59,10 +59,44 @@ impl<'a, C: Config> Lexer<'a, C> {
         // SAFETY: Caller guarantees `pos` is the position of an ASCII byte
         let after_line_break = unsafe { pos.add(1) };
 
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        let (byte, window) = {
+            let bytes = self.source.str_from_pos_to_end(after_line_break).as_bytes();
+            if let Some(chunk) = bytes.first_chunk::<32>()
+                && let (indent, end) = indent_and_name(chunk)
+                && indent < 16
+            {
+                // SAFETY: All skipped bytes are ASCII indentation.
+                self.source.set_position(unsafe { after_line_break.add(indent) });
+                (chunk[indent], Some((chunk, indent, end)))
+            } else {
+                (self.skip_line_whitespace(after_line_break).unwrap_or(b' '), None)
+            }
+        };
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
         let byte = self.skip_line_whitespace(after_line_break).unwrap_or(b' ');
         let pos = self.source.position();
 
         if is_identifier_start_ascii_byte(byte) {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if let Some((chunk, indent, end)) = window
+                && end < 16
+                && chunk[end].is_ascii()
+                && chunk[end] != b'\\'
+            {
+                let len = end - indent;
+                let word = chunk[indent..].first_chunk::<17>().unwrap();
+                let kind =
+                    super::keyword::masked(word, len, u64::MAX >> (8 * 8usize.saturating_sub(len)));
+                // SAFETY: The entire skipped identifier is ASCII.
+                let end = unsafe { pos.add(len) };
+                self.source.set_position(end);
+                return self.finish_fresh_token_on_new_line(kind, pos, end);
+            }
             // Keywords are more common than identifiers at the start of a line,
             // so check for a keyword whatever the first letter is.
             // SAFETY: `byte` is the byte at `pos`, and it is ASCII
@@ -126,5 +160,60 @@ impl<'a, C: Config> Lexer<'a, C> {
 
         // Comments, and everything else
         self.next_token_after_trivia()
+    }
+}
+
+/// Independent whitespace and identifier tests on one unshifted load.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+// Keep both masks available to the line-start handler.
+#[inline(always)]
+fn indent_and_name(chunk: &[u8; 32]) -> (usize, usize) {
+    use std::arch::aarch64::*;
+
+    const HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 4, 16, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LO: [u8; 16] = [26, 30, 30, 30, 31, 30, 30, 30, 30, 30, 28, 4, 4, 4, 4, 12];
+    // SAFETY: All three loads have at least 16 accessible bytes. NEON is enabled.
+    let (ws, id) = unsafe {
+        let v = vld1q_u8(chunk.as_ptr());
+        let hi = vqtbl1q_u8(vld1q_u8(HI.as_ptr()), vshrq_n_u8::<4>(v));
+        let lo = vqtbl1q_u8(vld1q_u8(LO.as_ptr()), vandq_u8(v, vdupq_n_u8(15)));
+        // TAB and CR differ only at bit 2.
+        let folded = vandq_u8(v, vdupq_n_u8(!4));
+        let tab_or_cr = vceqq_u8(folded, vdupq_n_u8(b'\t'));
+        let space = vceqq_u8(v, vdupq_n_u8(b' '));
+        let line = vceqq_u8(v, vdupq_n_u8(b'\n'));
+        let blanks = vorrq_u8(tab_or_cr, vorrq_u8(space, line));
+        let pack = |x| {
+            let v = vshrn_n_u16::<4>(vreinterpretq_u16_u8(x));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(v))
+        };
+        (pack(blanks), pack(vtstq_u8(hi, lo)))
+    };
+    // Only bridge the initial whitespace run. Whitespace later in the
+    // chunk ends a name and must not bridge two adjacent identifiers.
+    let leading = ws & !ws.wrapping_add(1);
+    ((ws.trailing_ones() / 4) as usize, ((id | leading).trailing_ones() / 4) as usize)
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[test]
+fn exact_indent_and_name() {
+    for first in 0..=16 {
+        for i in 0..16 {
+            for b in u8::MIN..=u8::MAX {
+                let mut bytes = [b'a'; 32];
+                bytes[..first].fill(b' ');
+                bytes[i] = b;
+                let ws = bytes[..16]
+                    .iter()
+                    .take_while(|&&x| matches!(x, b'\t' | b'\r' | b'\n' | b' '))
+                    .count();
+                let tail = bytes[ws..16]
+                    .iter()
+                    .take_while(|&&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'$'))
+                    .count();
+                assert_eq!(indent_and_name(&bytes), (ws, ws + tail));
+            }
+        }
     }
 }
