@@ -236,7 +236,7 @@ mod tests {
         for text in [
             "f(x); const y = ;",
             "f(/* unfinished",
-            "x => { return x; };",
+            "x => { return x;",
             "const x: string = 'a';",
             "f(); const el = <Tag />;",
             "f('unterminated",
@@ -304,6 +304,43 @@ mod tests {
         let invalid = tree.parse(Source::from_bytes(&[0xff], ty, &arena));
         assert!(invalid.fatal_error);
         assert_eq!(tree.nodes(), []);
+    }
+
+    #[test]
+    fn functions_and_blocks() {
+        for text in [
+            "function f(a, b,) { let c, d = a; return d + b }",
+            "export function f() { return }",
+            "export default function () { function g() {} return g() }",
+            "const f = function named(x) { return x };",
+            "f(() => { let x; x = 1; return x; });",
+            "const f = ( x ) => x * 2;",
+            "const g = (a, b,) => () => { return a + b; };",
+            "const h = x => { return\nfoo() };",
+            "const v = (x).method((y));",
+        ] {
+            for ty in [SourceType::mjs(), SourceType::ts(), SourceType::tsx()] {
+                assert!(compare(text, ty), "{text}");
+                for (end, _) in text.char_indices() {
+                    compare(&text[..end], ty);
+                }
+            }
+        }
+        for text in [
+            "return 1",
+            "function () {}",
+            "function f(a,,) {}",
+            "const x;",
+            "const f = ()",
+            "f((a,b))",
+            "f((a + b) => b)",
+            "x = (a)\n=> a",
+            "x => { import 'x'; }",
+        ] {
+            assert!(!compare(text, SourceType::mjs()), "{text}");
+        }
+        let nested = format!("{}{}", "function f() {".repeat(65), "}".repeat(65));
+        assert!(!compare(&nested, SourceType::mjs()));
     }
 
     #[test]
@@ -387,7 +424,7 @@ mod tests {
         ] {
             assert!(compare(text, SourceType::mjs()), "{text}");
         }
-        for text in ["a?.b = x", "a?.", "x\n=> x", "x => {}", "x.y => z", "a?.[i"] {
+        for text in ["a?.b = x", "a?.", "x\n=> x", "x => {", "x.y => z", "a?.[i"] {
             assert!(!compare(text, SourceType::mjs()), "{text}");
         }
     }

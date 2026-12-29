@@ -192,7 +192,17 @@ impl Direct<'_, '_> {
     }
 
     fn program(&mut self, module: bool) -> Option<()> {
+        self.statements(module, 0)?;
+        self.end = self.token.end();
+        self.close(0, 0, A::Program);
+        Some(())
+    }
+
+    fn statements(&mut self, module: bool, depth: u32) -> Option<()> {
         while self.token.kind() != K::Eof {
+            if depth != 0 && self.token.kind() == K::RCurly {
+                break;
+            }
             let first = self.mark()?;
             let start = self.token.start();
             let export = module && self.token.kind() == K::Export;
@@ -206,29 +216,64 @@ impl Direct<'_, '_> {
                     A::ImportDeclaration
                 }
                 K::LCurly | K::Star if export => self.exports(first)?,
-                K::Const | K::Var | K::Let => {
+                K::Function => {
+                    self.function(depth, true)?;
+                    if export {
+                        self.close(first, start, A::ExportDeclaration);
+                    }
+                    continue;
+                }
+                K::Return if depth != 0 => {
                     self.bump()?;
-                    let binding = self.token.start();
-                    self.binding()?;
-                    self.expect(K::Eq)?;
-                    self.expr(0)?;
-                    self.close(first, binding, A::VariableDeclarator);
+                    if !self.token.is_on_new_line()
+                        && !matches!(self.token.kind(), K::RCurly | K::Semicolon)
+                    {
+                        self.expr(depth)?;
+                    }
+                    A::ReturnStatement
+                }
+                K::Const | K::Var | K::Let => {
+                    let required = self.token.kind() == K::Const;
+                    self.bump()?;
+                    loop {
+                        let item = self.mark()?;
+                        let binding = self.token.start();
+                        self.binding()?;
+                        if self.token.kind() == K::Eq {
+                            self.bump()?;
+                            self.expr(depth)?;
+                        } else if required {
+                            return None;
+                        }
+                        self.close(item, binding, A::VariableDeclarator);
+                        if self.token.kind() != K::Comma {
+                            break;
+                        }
+                        self.bump()?;
+                    }
                     A::VariableDeclaration
                 }
                 K::Default if export => {
                     self.bump()?;
-                    self.expr(0)?;
+                    if self.token.kind() == K::Function {
+                        self.function(depth, false)?;
+                        self.close(first, start, A::ExportDefaultDeclaration);
+                        continue;
+                    }
+                    self.expr(depth)?;
                     A::ExportDefaultDeclaration
                 }
                 K::Ident | K::Module | K::This if !export => {
-                    self.expr(0)?;
+                    self.expr(depth)?;
                     A::ExpressionStatement
                 }
                 _ => return None,
             };
             if self.token.kind() == K::Semicolon {
                 self.bump()?;
-            } else if self.token.kind() != K::Eof && !self.token.is_on_new_line() {
+            } else if !matches!(self.token.kind(), K::Eof | K::RCurly)
+                && !self.token.is_on_new_line()
+            {
                 return None;
             }
             if export && kind == A::VariableDeclaration {
@@ -238,8 +283,51 @@ impl Direct<'_, '_> {
                 self.close(first, start, kind);
             }
         }
-        self.end = self.token.end();
-        self.close(0, 0, A::Program);
+        Some(())
+    }
+
+    fn function(&mut self, depth: u32, name_required: bool) -> Option<()> {
+        let first = self.mark()?;
+        let start = self.token.start();
+        self.bump()?;
+        if name_required || self.token.kind() == K::Ident {
+            self.binding()?;
+        }
+        let params = self.mark()?;
+        let paren = self.token.start();
+        self.expect(K::LParen)?;
+        self.parameters(params, paren)?;
+        self.body(depth + 1)?;
+        self.close(first, start, A::Function);
+        Some(())
+    }
+
+    fn parameters(&mut self, first: u32, start: u32) -> Option<()> {
+        while self.token.kind() != K::RParen {
+            let item = self.mark()?;
+            let name = self.token.start();
+            self.binding()?;
+            self.close(item, name, A::FormalParameter);
+            if self.token.kind() != K::Comma {
+                break;
+            }
+            self.bump()?;
+        }
+        self.expect(K::RParen)?;
+        self.close(first, start, A::FormalParameters);
+        Some(())
+    }
+
+    fn body(&mut self, depth: u32) -> Option<()> {
+        if depth >= 64 {
+            return None;
+        }
+        let first = self.mark()?;
+        let start = self.token.start();
+        self.expect(K::LCurly)?;
+        self.statements(false, depth)?;
+        self.expect(K::RCurly)?;
+        self.close(first, start, A::FunctionBody);
         Some(())
     }
 
@@ -262,24 +350,25 @@ impl Direct<'_, '_> {
             self.primary(first, start, depth)?;
         }
 
-        // A single bare identifier is also a complete arrow parameter. Reuse
-        // the leaf, changing only its role once the arrow resolves the ambiguity.
         if self.token.kind() == K::Arrow {
-            if minimum != P::Assign as u8
-                || token != K::Ident
-                || self.token.is_on_new_line()
-                || self.nodes.last()?.kind != A::IdentifierReference
-            {
+            if minimum != P::Assign as u8 || self.token.is_on_new_line() {
                 return None;
             }
-            self.nodes.last_mut()?.kind = A::BindingIdentifier;
-            self.close(first, start, A::FormalParameter);
-            self.close(first, start, A::FormalParameters);
+            match (token, self.nodes.last()?.kind) {
+                (K::Ident, A::IdentifierReference) => {
+                    self.nodes.last_mut()?.kind = A::BindingIdentifier;
+                    self.close(first, start, A::FormalParameter);
+                    self.close(first, start, A::FormalParameters);
+                }
+                (K::LParen, A::FormalParameters) => {}
+                _ => return None,
+            }
             self.bump()?;
             if self.token.kind() == K::LCurly {
-                return None;
+                self.body(depth + 1)?;
+            } else {
+                self.expr(depth + 1)?;
             }
-            self.expr(depth + 1)?;
             self.close(first, start, A::ArrowFunctionExpression);
             return Some(());
         }
@@ -378,10 +467,38 @@ impl Direct<'_, '_> {
                 self.list(K::RCurly, depth)?;
                 self.close(first, start, A::ObjectExpression);
             }
+            K::Function => self.function(depth, false)?,
             K::LParen => {
                 self.bump()?;
+                if self.token.kind() == K::RParen {
+                    self.parameters(first, start)?;
+                    return (self.token.kind() == K::Arrow).then_some(());
+                }
+                // Delay classifying a lone identifier until the closing
+                // parenthesis or comma resolves the arrow ambiguity.
+                let ident = self.token.kind() == K::Ident;
+                let name = self.token.start();
                 self.expr(depth + 1)?;
+                let single = ident
+                    && self.nodes.len() == first as usize + 1
+                    && self.nodes.last()?.kind == A::IdentifierReference
+                    && self.nodes.last()?.span.start == name;
+                if single && self.token.kind() == K::Comma {
+                    self.nodes.last_mut()?.kind = A::BindingIdentifier;
+                    self.close(first, name, A::FormalParameter);
+                    self.bump()?;
+                    self.parameters(first, start)?;
+                    return (self.token.kind() == K::Arrow).then_some(());
+                }
+                let end = self.end;
                 self.expect(K::RParen)?;
+                if single && self.token.kind() == K::Arrow {
+                    self.nodes.last_mut()?.kind = A::BindingIdentifier;
+                    self.close(first, name, A::FormalParameter);
+                    self.nodes.last_mut()?.span.end = end;
+                    self.close(first, start, A::FormalParameters);
+                    return Some(());
+                }
                 self.close(first, start, A::ParenthesizedExpression);
             }
             _ => return None,
