@@ -2,7 +2,7 @@
 //!
 //! One record per Oxc visitor node, in postorder. The tree owns no arena references.
 //! Keep the original source for spelling and punctuation. This representation omits
-//! decoded values, operator fields, comments, semantic IDs and module records.
+//! decoded values, comments, semantic IDs and module records.
 
 mod direct;
 mod traversal;
@@ -12,10 +12,26 @@ use oxc_ast::{AstKind, AstType, ast::Program};
 use oxc_ast_visit::Visit;
 use oxc_diagnostics::Diagnostics;
 use oxc_span::{GetSpan, Span};
+use oxc_syntax::operator::{
+    AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
+};
 
 use crate::{
     NoTokensParserConfig, ParseOptions, ParserReturn, Source, ValidSource, invalid_parser_return,
 };
+
+/// Operator metadata occupies two bytes of the compact record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Operator {
+    None,
+    Binary(BinaryOperator),
+    Logical(LogicalOperator),
+    Unary(UnaryOperator),
+    Assignment(AssignmentOperator),
+    Prefix(UpdateOperator),
+    Postfix(UpdateOperator),
+}
 
 /// A subtree ending at slot `i` occupies `first..=i`. Leaves have `first == i`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +40,9 @@ pub struct Node {
     pub span: Span,
     pub first: u32,
     pub kind: AstType,
+    pub operator: Operator,
+    /// Whether this particular call or member access uses `?.`.
+    pub optional: bool,
 }
 
 const _: () = assert!(size_of::<Node>() == 16);
@@ -128,7 +147,23 @@ impl<'a> Visit<'a> for Projector<'_> {
 
     fn leave_node(&mut self, kind: AstKind<'a>) {
         let first = self.0.open.pop().unwrap();
-        self.0.nodes.push(Node { span: kind.span(), first, kind: kind.ty() });
+        let operator = match kind {
+            AstKind::BinaryExpression(e) => Operator::Binary(e.operator),
+            AstKind::UnaryExpression(e) => Operator::Unary(e.operator),
+            AstKind::LogicalExpression(e) => Operator::Logical(e.operator),
+            AstKind::AssignmentExpression(e) => Operator::Assignment(e.operator),
+            AstKind::UpdateExpression(e) if e.prefix => Operator::Prefix(e.operator),
+            AstKind::UpdateExpression(e) => Operator::Postfix(e.operator),
+            _ => Operator::None,
+        };
+        let optional = match kind {
+            AstKind::CallExpression(e) => e.optional,
+            AstKind::StaticMemberExpression(e) => e.optional,
+            AstKind::ComputedMemberExpression(e) => e.optional,
+            AstKind::PrivateFieldExpression(e) => e.optional,
+            _ => false,
+        };
+        self.0.nodes.push(Node { span: kind.span(), first, kind: kind.ty(), operator, optional });
     }
 }
 
@@ -262,5 +297,24 @@ mod tests {
         let invalid = tree.parse(Source::from_bytes(&[0xff], ty, &arena));
         assert!(invalid.fatal_error);
         assert_eq!(tree.nodes(), []);
+    }
+
+    #[test]
+    fn operators_and_associativity() {
+        for text in [
+            "x = a + b * c / d - e;",
+            "module.exports = ok ? a.b * (x + 3) - y : f(x || z);",
+            "x = y = a ** b ** c;",
+            "const x = !a || b && c ? -d : e ? f : g;",
+            "obj[k] += (a ?? b) && typeof x === 'string';",
+            "a.b = f(x + 2, void 0);",
+            "a = b ? c = x : d = y;",
+        ] {
+            assert!(compare(text, SourceType::mjs()), "{text}");
+        }
+        for text in ["a ?? b || c", "a && b ?? c", "x = -a ** b", "f() = 1", "a + ;", "a ? b"] {
+            assert!(!compare(text, SourceType::mjs()), "{text}");
+        }
+        assert!(!compare("f<T>(x);", SourceType::ts()));
     }
 }

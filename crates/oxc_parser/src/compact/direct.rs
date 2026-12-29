@@ -5,8 +5,13 @@ use oxc_ast::AstType as A;
 use oxc_data_structures::brands::{BrandOrigin, BrandScope};
 use oxc_span::Span;
 
-use super::Node;
+use super::{Node, Operator};
+use crate::js::operator::{
+    kind_to_precedence, map_assignment_operator, map_binary_operator, map_logical_operator,
+    map_unary_operator,
+};
 use crate::{Kind as K, Lexer, Token, ValidSource, config::NoTokensLexerConfig};
+use oxc_syntax::{operator::LogicalOperator, precedence::Precedence as P};
 
 pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool {
     let ty = source.source_type();
@@ -16,7 +21,7 @@ pub(super) fn parse<'a>(nodes: &mut Vec<Node>, source: &ValidSource<'a>) -> bool
     BrandOrigin::scope_within(|origin, _: BrandScope<'_, 'a>| {
         let mut lexer = Lexer::new(source, NoTokensLexerConfig, origin);
         let token = lexer.first_token();
-        let mut p = Direct { lexer, token, nodes, end: 0 };
+        let mut p = Direct { lexer, token, nodes, end: 0, typescript: ty.is_typescript() };
         p.program(ty.is_module() || ty.is_unambiguous()).is_some()
             && p.lexer.errors.is_empty()
             && p.lexer.deferred_module_errors.is_empty()
@@ -29,6 +34,7 @@ struct Direct<'a, 't> {
     token: Token,
     nodes: &'t mut Vec<Node>,
     end: u32,
+    typescript: bool,
 }
 
 impl Direct<'_, '_> {
@@ -37,7 +43,17 @@ impl Direct<'_, '_> {
     }
 
     fn close(&mut self, first: u32, start: u32, kind: A) {
-        self.nodes.push(Node { span: Span::new(start, self.end), first, kind });
+        self.emit(first, start, kind, Operator::None);
+    }
+
+    fn emit(&mut self, first: u32, start: u32, kind: A, operator: Operator) {
+        self.nodes.push(Node {
+            span: Span::new(start, self.end),
+            first,
+            kind,
+            operator,
+            optional: false,
+        });
     }
 
     fn bump(&mut self) -> Option<()> {
@@ -91,7 +107,7 @@ impl Direct<'_, '_> {
                     self.expr(0)?;
                     A::ExportDefaultDeclaration
                 }
-                K::Ident | K::This if !export => {
+                K::Ident | K::Module | K::This if !export => {
                     self.expr(0)?;
                     A::ExpressionStatement
                 }
@@ -113,13 +129,96 @@ impl Direct<'_, '_> {
     }
 
     fn expr(&mut self, depth: u32) -> Option<()> {
+        self.expression(depth, P::Assign as u8)
+    }
+
+    fn expression(&mut self, depth: u32, minimum: u8) -> Option<()> {
         if depth >= 64 {
             return None;
         }
         let first = self.mark()?;
         let start = self.token.start();
+        let token = self.token.kind();
+        if token.is_unary_operator() {
+            self.bump()?;
+            self.expression(depth + 1, P::Prefix as u8)?;
+            self.emit(first, start, A::UnaryExpression, Operator::Unary(map_unary_operator(token)));
+        } else {
+            self.primary(first, start, depth)?;
+        }
+
+        loop {
+            let token = self.token.kind();
+            if token == K::Question && minimum <= P::Conditional as u8 {
+                self.bump()?;
+                self.expr(depth + 1)?;
+                self.expect(K::Colon)?;
+                self.expr(depth + 1)?;
+                self.close(first, start, A::ConditionalExpression);
+                return Some(());
+            }
+            if token.is_assignment_operator() && minimum <= P::Assign as u8 {
+                if !matches!(
+                    self.nodes.last()?.kind,
+                    A::IdentifierReference
+                        | A::StaticMemberExpression
+                        | A::ComputedMemberExpression
+                ) {
+                    return None;
+                }
+                self.bump()?;
+                self.expr(depth + 1)?;
+                self.emit(
+                    first,
+                    start,
+                    A::AssignmentExpression,
+                    Operator::Assignment(map_assignment_operator(token)),
+                );
+                return Some(());
+            }
+            let Some(precedence) = kind_to_precedence(token) else { return Some(()) };
+            if (precedence as u8) < minimum {
+                return Some(());
+            }
+            // Angle brackets can introduce type arguments. Leave those and
+            // TS assertions to the full parser, including their diagnostics.
+            if matches!(token, K::As | K::Satisfies)
+                || (self.typescript && matches!(token, K::LAngle | K::ShiftLeft))
+                || (token == K::Star2 && self.nodes.last()?.kind == A::UnaryExpression)
+            {
+                return None;
+            }
+            let left = self.nodes.last()?.operator;
+            self.bump()?;
+            let right_min = precedence as u8 + u8::from(!precedence.is_right_associative());
+            self.expression(depth + 1, right_min)?;
+            if token.is_logical_operator() {
+                let op = map_logical_operator(token);
+                // Mixing ?? with && or || requires explicit parentheses.
+                for side in [left, self.nodes.last()?.operator] {
+                    if let Operator::Logical(child) = side
+                        && (child == LogicalOperator::Coalesce) != (op == LogicalOperator::Coalesce)
+                    {
+                        return None;
+                    }
+                }
+                self.emit(first, start, A::LogicalExpression, Operator::Logical(op));
+            } else if token.is_binary_operator() {
+                self.emit(
+                    first,
+                    start,
+                    A::BinaryExpression,
+                    Operator::Binary(map_binary_operator(token)),
+                );
+            } else {
+                return None;
+            }
+        }
+    }
+
+    fn primary(&mut self, first: u32, start: u32, depth: u32) -> Option<()> {
         match self.token.kind() {
-            K::Ident => self.leaf(A::IdentifierReference)?,
+            K::Ident | K::Module => self.leaf(A::IdentifierReference)?,
             K::This => self.leaf(A::ThisExpression)?,
             K::Str => self.leaf(A::StringLiteral)?,
             K::True | K::False => self.leaf(A::BooleanLiteral)?,
