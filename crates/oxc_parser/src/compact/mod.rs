@@ -5,7 +5,9 @@
 //! decoded values, comments, semantic IDs and module records.
 
 mod direct;
+mod literals;
 mod traversal;
+pub use literals::{Literal, LiteralView};
 pub use traversal::SiblingIndex;
 
 use oxc_ast::{AstKind, AstType, ast::Program};
@@ -108,10 +110,14 @@ impl CompactTree {
 
     /// Replace the tree with a structural snapshot of an existing program.
     pub fn project(&mut self, program: &Program<'_>) {
+        self.project_with(program, |_, _| {});
+    }
+
+    fn project_with<'a>(&mut self, program: &Program<'a>, record: impl FnMut(usize, AstKind<'a>)) {
         self.nodes.clear();
         self.open.clear();
         self.nodes.reserve(program.next_node_id.get().min(1 << 22) as usize);
-        Projector(self).visit_program(program);
+        Projector(self, record).visit_program(program);
     }
 
     pub fn nodes(&self) -> &[Node] {
@@ -138,14 +144,15 @@ impl CompactTree {
     }
 }
 
-struct Projector<'t>(&'t mut CompactTree);
+struct Projector<'t, F>(&'t mut CompactTree, F);
 
-impl<'a> Visit<'a> for Projector<'_> {
+impl<'a, F: FnMut(usize, AstKind<'a>)> Visit<'a> for Projector<'_, F> {
     fn enter_node(&mut self, _: AstKind<'a>) {
         self.0.open.push(u32::try_from(self.0.nodes.len()).expect("too many syntax nodes"));
     }
 
     fn leave_node(&mut self, kind: AstKind<'a>) {
+        (self.1)(self.0.nodes.len(), kind);
         let first = self.0.open.pop().unwrap();
         let operator = match kind {
             AstKind::BinaryExpression(e) => Operator::Binary(e.operator),
