@@ -6,7 +6,7 @@ use std::{env, fs, hint::black_box, time::Instant};
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, AstType};
 use oxc_ast_visit::Visit;
-use oxc_parser::{Parser, compact::CompactTree};
+use oxc_parser::{Source, compact::CompactTree};
 use oxc_span::{GetSpan, SourceType, Span};
 
 #[derive(Default)]
@@ -27,6 +27,11 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CSV timing output and benchmark metadata"
+)]
 fn main() {
     let inputs: Vec<_> = env::args()
         .skip(1)
@@ -45,12 +50,12 @@ fn main() {
     let mut scratch = 0;
     for (text, ty) in &inputs {
         arena.reset();
-        let ret = Parser::new(&arena, text, *ty).with_options(CompactTree::options()).parse();
+        let ret = Source::from_str(text, *ty, &arena).parse_with_options(CompactTree::options());
         assert!(ret.diagnostics.is_empty(), "{:?}", ret.diagnostics);
         reference.project(&ret.program);
         typed_bytes += arena.used_bytes();
         arena.reset();
-        let status = tree.parse(&arena, text, *ty);
+        let status = tree.parse(Source::from_str(text, *ty, &arena));
         assert!(status.diagnostics.is_empty() && !status.fatal_error);
         assert_eq!(tree.nodes(), reference.nodes());
         direct += usize::from(status.direct);
@@ -67,36 +72,36 @@ fn main() {
     println!("round,mode,build_ns,walk_ns");
     for round in 0..=12 {
         let mut expected = None;
-        for compact in [round % 2 == 0, round % 2 != 0] {
+        for offset in 0..3 {
+            let mode = ["typed", "compact", "hybrid"][(round + offset) % 3];
             let mut build = 0;
             let mut walk = 0;
             let mut scan = Scan::default();
             for (text, ty) in &inputs {
                 arena.reset();
                 let start = Instant::now();
-                if compact {
-                    let status = tree.parse(&arena, black_box(text), *ty);
-                    black_box(&status);
-                    let built = Instant::now();
+                let source = Source::from_str(black_box(text), *ty, &arena);
+                let typed = match mode {
+                    "typed" => Some(source.parse_with_options(CompactTree::options())),
+                    "hybrid" => tree.parse_or_typed(source),
+                    _ => {
+                        black_box(tree.parse(source));
+                        None
+                    }
+                };
+                let built = Instant::now();
+                if let Some(ret) = black_box(&typed) {
+                    scan.visit_program(&ret.program);
+                } else {
                     for node in black_box(tree.nodes()) {
                         scan.record(node.kind, node.span);
                     }
-                    walk += built.elapsed().as_nanos();
-                    build += (built - start).as_nanos();
-                } else {
-                    let ret = Parser::new(&arena, black_box(text), *ty)
-                        .with_options(CompactTree::options())
-                        .parse();
-                    black_box(&ret);
-                    let built = Instant::now();
-                    scan.visit_program(&ret.program);
-                    walk += built.elapsed().as_nanos();
-                    build += (built - start).as_nanos();
                 }
+                walk += built.elapsed().as_nanos();
+                build += (built - start).as_nanos();
             }
             assert_eq!(*expected.get_or_insert(scan.0), scan.0);
             if round != 0 {
-                let mode = if compact { "compact" } else { "typed" };
                 println!("{round},{mode},{build},{walk}");
             }
         }

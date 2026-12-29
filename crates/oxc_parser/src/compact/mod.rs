@@ -1,0 +1,264 @@
+//! Experimental, source-backed syntax tree for structural queries.
+//!
+//! One record per Oxc visitor node, in postorder. The tree owns no arena references.
+//! Keep the original source for spelling and punctuation. This representation omits
+//! decoded values, operator fields, comments, semantic IDs and module records.
+
+mod direct;
+
+use oxc_ast::{AstKind, AstType, ast::Program};
+use oxc_ast_visit::Visit;
+use oxc_diagnostics::Diagnostics;
+use oxc_span::{GetSpan, Span};
+
+use crate::{
+    NoTokensParserConfig, ParseOptions, ParserReturn, Source, ValidSource, invalid_parser_return,
+};
+
+/// A subtree ending at slot `i` occupies `first..=i`. Leaves have `first == i`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct Node {
+    pub span: Span,
+    pub first: u32,
+    pub kind: AstType,
+}
+
+const _: () = assert!(size_of::<Node>() == 16);
+
+/// Reusable storage. Node indices are local to the most recent parse.
+#[derive(Default)]
+pub struct CompactTree {
+    nodes: Vec<Node>,
+    open: Vec<u32>,
+}
+
+/// Diagnostics for the current tree. A fatal error leaves the tree empty.
+#[derive(Debug)]
+pub struct ParseStatus {
+    pub diagnostics: Diagnostics,
+    pub fatal_error: bool,
+    pub direct: bool,
+}
+
+impl CompactTree {
+    /// Emit simple declarations, data literals, member accesses and calls directly.
+    /// On other inputs, project the typed syntax tree, preserving parser diagnostics.
+    pub fn parse(&mut self, source: Source<'_>) -> ParseStatus {
+        let Some(ret) = self.parse_or_typed(source) else {
+            return ParseStatus {
+                diagnostics: Diagnostics::new(),
+                fatal_error: false,
+                direct: true,
+            };
+        };
+        if !ret.fatal_error {
+            self.project(&ret.program);
+        }
+        ParseStatus { diagnostics: ret.diagnostics, fatal_error: ret.fatal_error, direct: false }
+    }
+
+    /// For consumers able to traverse either layout. Returns `None` on direct success,
+    /// with the compact nodes available through [`Self::nodes`]. Otherwise returns
+    /// the typed parse result and leaves no partial compact nodes.
+    pub fn parse_or_typed<'a>(&mut self, source: Source<'a>) -> Option<ParserReturn<'a>> {
+        self.nodes.clear();
+        let arena = source.allocator();
+        let ty = source.source_type();
+        let source = match ValidSource::new(source) {
+            Ok(source) => source,
+            Err(error) => return Some(invalid_parser_return(error, ty, arena, false)),
+        };
+        if direct::parse(&mut self.nodes, &source) {
+            return None;
+        }
+        self.nodes.clear();
+        Some(Source::parse_valid_source(source, Self::options(), NoTokensParserConfig))
+    }
+
+    /// Syntax-only options for comparing against the typed parser.
+    pub fn options() -> ParseOptions {
+        ParseOptions {
+            enable_ident_hashes: false,
+            build_module_record: false,
+            ..ParseOptions::default()
+        }
+    }
+
+    /// Replace the tree with a structural snapshot of an existing program.
+    pub fn project(&mut self, program: &Program<'_>) {
+        self.nodes.clear();
+        self.open.clear();
+        self.nodes.reserve(program.next_node_id.get().min(1 << 22) as usize);
+        Projector(self).visit_program(program);
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// Iterate immediate children from right to left, skipping whole subtrees.
+    pub fn children_rev(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let first = self.nodes.get(index).map_or(index, |node| node.first as usize);
+        let mut cursor = index;
+        std::iter::from_fn(move || {
+            if cursor <= first {
+                return None;
+            }
+            let child = cursor - 1;
+            cursor = self.nodes[child].first as usize;
+            Some(child)
+        })
+    }
+
+    /// Heap capacity retained across parses, excluding the caller's arena and source.
+    pub fn storage_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>() + self.open.capacity() * size_of::<u32>()
+    }
+}
+
+struct Projector<'t>(&'t mut CompactTree);
+
+impl<'a> Visit<'a> for Projector<'_> {
+    fn enter_node(&mut self, _: AstKind<'a>) {
+        self.0.open.push(u32::try_from(self.0.nodes.len()).expect("too many syntax nodes"));
+    }
+
+    fn leave_node(&mut self, kind: AstKind<'a>) {
+        let first = self.0.open.pop().unwrap();
+        self.0.nodes.push(Node { span: kind.span(), first, kind: kind.ty() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_allocator::Allocator;
+    use oxc_span::SourceType;
+
+    #[test]
+    fn postorder_and_reuse() {
+        let mut tree = CompactTree::default();
+        let arena = Allocator::default();
+        let text = "f(g(x), y);";
+        assert!(
+            tree.parse(Source::from_str(text, SourceType::mjs(), &arena)).diagnostics.is_empty()
+        );
+        let nodes = tree.nodes();
+        let root = nodes.len() - 1;
+        assert_eq!(nodes[root].kind, AstType::Program);
+        assert_eq!(nodes[root].first, 0);
+        let children = tree.children_rev(root - 2).map(|i| nodes[i].span.source_text(text));
+        assert!(children.eq(["y", "g(x)", "f"]));
+        assert!(tree.parse(Source::from_str("const =", SourceType::mjs(), &arena)).fatal_error);
+        assert_eq!(tree.nodes(), []);
+        assert!(!tree.parse(Source::from_str("", SourceType::mjs(), &arena)).fatal_error);
+        assert_eq!(tree.nodes().len(), 1);
+    }
+
+    fn compare(text: &str, ty: SourceType) -> bool {
+        let arena = Allocator::default();
+        let mut actual = CompactTree::default();
+        let mut expected = CompactTree::default();
+        let status = actual.parse(Source::from_str(text, ty, &arena));
+        let ret = Source::from_str(text, ty, &arena).parse_with_options(CompactTree::options());
+        assert_eq!(status.fatal_error, ret.fatal_error, "{text}");
+        assert_eq!(status.diagnostics, ret.diagnostics, "{text}");
+        if !ret.fatal_error {
+            expected.project(&ret.program);
+        }
+        assert_eq!(actual.nodes(), expected.nodes(), "{text}");
+        status.direct
+    }
+
+    #[test]
+    fn direct_matches_typed_visitor() {
+        for text in [
+            "  f(x, g(y,), this.a[b]);  ",
+            "const x = [{ default: true, key: null }, 42, 3.5];",
+            "export const x = {a: 0, b: '東京'};",
+            r#"export default {"x": ["\n", "🍓", false,],};"#,
+            "let π = (f(x)); π.value();",
+            "var v = []; v[1](2).x;",
+        ] {
+            for ty in [SourceType::mjs(), SourceType::ts(), SourceType::tsx()] {
+                assert!(compare(text, ty), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_discards_partial_nodes_and_preserves_errors() {
+        for text in [
+            "f(x); const y = ;",
+            "f(/* comment */ x);",
+            "x => x + 1;",
+            "const x: string = 'a';",
+            "f(); const el = <Tag />;",
+            "f('unterminated",
+            "export default { a: ];",
+            "const x = /a/g;",
+            "const x = [,,];",
+        ] {
+            assert!(!compare(text, SourceType::tsx()), "{text}");
+        }
+        let nested = format!("const x = {}0{};", "[".repeat(65), "]".repeat(65));
+        assert!(!compare(&nested, SourceType::mjs()));
+    }
+
+    #[test]
+    fn truncated_inputs_match_typed_parser() {
+        for text in ["const x = [{a: 12.3}, true];", "export default f(x.y[2], 'あ');"] {
+            for (end, _) in text.char_indices() {
+                compare(&text[..end], SourceType::mjs());
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_tokens_match_or_fall_back() {
+        for expr in [
+            "08",
+            "01",
+            "0.5",
+            "1.",
+            "1_2",
+            "1__2",
+            "1.2e3",
+            "1..toString()",
+            r"'\8'",
+            r"'\xZ1'",
+            r"'\uD800'",
+            r"\u0061",
+            r"\u0069f",
+            "a.b",
+            "a.let",
+            "a.default",
+            "f(x,)",
+            "f(x,,)",
+            "({__proto__:0,__proto__:1})",
+            "{get:0, set:1, true:2, null:3}",
+            "f(// comment\nx)",
+            "f(π)",
+            "x?.y",
+        ] {
+            for ty in [SourceType::mjs(), SourceType::ts(), SourceType::script()] {
+                compare(&format!("const x = {expr};"), ty);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_fallback_clears_direct_prefix() {
+        let arena = Allocator::default();
+        let mut tree = CompactTree::default();
+        let ty = SourceType::mjs();
+        assert!(tree.parse_or_typed(Source::from_str("f();", ty, &arena)).is_none());
+        let result = tree.parse_or_typed(Source::from_str("f(); if (x) g();", ty, &arena)).unwrap();
+        assert_eq!(result.program.body.len(), 2);
+        assert_eq!(tree.nodes(), []);
+        let invalid = tree.parse(Source::from_bytes(&[0xff], ty, &arena));
+        assert!(invalid.fatal_error);
+        assert_eq!(tree.nodes(), []);
+    }
+}
