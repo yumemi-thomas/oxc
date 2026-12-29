@@ -300,6 +300,21 @@ impl<'a, C: Config> Lexer<'a, C> {
         self.finish_next_inner(kind, end, FinishTokenMode::Push)
     }
 
+    /// Consume only an adjacent call argument delimiter. Both bytes are
+    /// unambiguous single-token punctuators in this lexical goal.
+    #[inline]
+    pub(crate) fn argument_delimiter(&mut self) -> Option<Token> {
+        let kind = match self.remaining().as_bytes().first()? {
+            b',' => Kind::Comma,
+            b')' => Kind::RParen,
+            _ => return None,
+        };
+        let start = self.source.position();
+        self.source.consume_checked(1)?;
+        self.trivia_builder.clear_annotation_comments();
+        Some(self.finish_fresh_token(kind, start, self.source.position()))
+    }
+
     /// Read next token in file.
     ///
     /// Use `first_token` or `first_token_without_hashbang` for first token, and this method for

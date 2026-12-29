@@ -1286,12 +1286,17 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     }
 
     fn parse_call_argument(&mut self) -> Argument<'a> {
-        // An adjacent comma or closing parenthesis rules out an arrow head,
-        // member access or operator. Keep the normal constructors so escapes,
-        // literal diagnostics and token recording behave identically.
-        if matches!(self.lexer.remaining().as_bytes().first(), Some(b',' | b')')) {
-            match self.cur_kind() {
-                Kind::Ident => return Argument::from(self.parse_plain_identifier_expression()),
+        // A delimiter immediately after an identifier rules out a continuation
+        // or an arrow head. Escaped names still need the lexer's decoded text.
+        let token = self.cur_token();
+        if token.kind() == Kind::Ident && !token.escaped() {
+            if let Some(next) = self.lexer.argument_delimiter() {
+                let name = self.ident(self.token_source(&token));
+                self.advance_to(next);
+                return Argument::from(Expression::new_identifier(token.span(), name, self));
+            }
+        } else if matches!(self.lexer.remaining().as_bytes().first(), Some(b',' | b')')) {
+            match token.kind() {
                 Kind::This => return Argument::from(self.parse_this_expression()),
                 kind if kind.is_literal() => {
                     return Argument::from(self.parse_literal_expression());
